@@ -1,0 +1,110 @@
+name: build-apk
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform
+        run: |
+          cp -r lib /tmp/lib_bak
+          cp -r sounds /tmp/sounds_bak
+          cp pubspec.yaml /tmp/pubspec_bak
+          cp -r android_native /tmp/native_bak
+          flutter create --platforms=android --project-name tasbeeh --org com.sobh .
+          rm -rf test
+          rm -rf lib && cp -r /tmp/lib_bak lib
+          cp /tmp/pubspec_bak pubspec.yaml
+          mkdir -p android/app/src/main/res/raw
+          cp /tmp/sounds_bak/*.mp3 android/app/src/main/res/raw/
+          mkdir -p android/app/src/main/kotlin/com/sobh/tasbeeh
+          cp /tmp/native_bak/*.kt android/app/src/main/kotlin/com/sobh/tasbeeh/
+
+      - name: Patch Android config
+        run: |
+          python3 - <<'EOF'
+          import re
+          m = 'android/app/src/main/AndroidManifest.xml'
+          s = open(m, encoding='utf8').read()
+          perms = (
+              '<uses-permission android:name="android.permission.INTERNET"/>\n'
+              '    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>\n'
+              '    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>\n'
+              '    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM"/>\n'
+              '    <uses-permission android:name="android.permission.VIBRATE"/>\n'
+              '    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>\n'
+              '    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>\n'
+              '    <uses-permission android:name="android.permission.WAKE_LOCK"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>\n'
+              '    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>\n'
+              '    <application'
+          )
+          s = s.replace('<application', perms, 1)
+          recv = (
+              '<receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver"/>\n'
+              '        <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">\n'
+              '            <intent-filter>\n'
+              '                <action android:name="android.intent.action.BOOT_COMPLETED"/>\n'
+              '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>\n'
+              '            </intent-filter>\n'
+              '        </receiver>\n'
+              '        <receiver android:exported="false" android:name="com.sobh.tasbeeh.AdhanReceiver"/>\n'
+              '        <receiver android:exported="false" android:name="com.sobh.tasbeeh.AdhanBootReceiver">\n'
+              '            <intent-filter>\n'
+              '                <action android:name="android.intent.action.BOOT_COMPLETED"/>\n'
+              '                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>\n'
+              '            </intent-filter>\n'
+              '        </receiver>\n'
+              '        <service android:exported="false" android:foregroundServiceType="mediaPlayback" android:name="com.sobh.tasbeeh.AdhanService"/>\n'
+              '    </application>'
+          )
+          s = s.replace('</application>', recv, 1)
+          s = re.sub(r'android:label="[^"]*"', 'android:label="المسبحة والأذكار"', s, count=1)
+          open(m, 'w', encoding='utf8').write(s)
+
+          g = 'android/app/build.gradle'
+          t = open(g, encoding='utf8').read()
+          t = t.replace('compileOptions {', 'compileOptions {\n        coreLibraryDesugaringEnabled true', 1)
+          t = re.sub(r'signingConfig\s*=?\s*signingConfigs\.debug',
+                     lambda mm: mm.group(0) + '\n            minifyEnabled false\n            shrinkResources false',
+                     t, count=1)
+          t += '\ndependencies {\n    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.0.4"\n}\n'
+          open(g, 'w', encoding='utf8').write(t)
+          EOF
+
+      - run: flutter pub get
+
+      - name: Fix plugin gradle files for this Flutter version
+        run: |
+          PUB="${PUB_CACHE:-$HOME/.pub-cache}"
+          for f in $(find "$PUB/hosted" -path '*geolocator_android*' -name build.gradle); do
+            echo "== before: $f"; grep -n "flutter\." "$f" || true
+            sed -i -e 's/flutter\.compileSdkVersion/34/g' \
+                   -e 's/flutter\.minSdkVersion/21/g' \
+                   -e 's/flutter\.targetSdkVersion/34/g' \
+                   -e '/ndkVersion[ =]*flutter\.ndkVersion/d' "$f"
+            echo "== after:"; grep -n "compileSdk\|minSdk" "$f" || true
+          done
+
+      - run: flutter build apk --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tasbeeh-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
